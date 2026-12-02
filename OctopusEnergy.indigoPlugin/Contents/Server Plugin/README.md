@@ -27,6 +27,7 @@ Bring your Octopus Energy (UK) account into Indigo: live tariff rates, smart met
 ### Historic devices
 - One device per month with day-by-day kWh and cost (`day01kWh` … `day31cost`) plus monthly totals
 - Create as many months back as you like from the meter's config dialog
+- Device names update automatically each month to match the month they show
 - Ideal for control pages, graphs and month-on-month comparisons
 
 ### Account and tariffs
@@ -118,6 +119,8 @@ Click **Create Historic Devices**. Each historic device has:
 | Include Standing Charge | Add the daily standing charge to each day's cost |
 
 Historic devices refresh shortly after midnight each day.
+
+**Automatic renaming:** because each device covers a month relative to today, the plugin renames historic devices when the month changes. On 1 December, for example, "History November 2026" becomes "History December 2026" and "History October 2026" becomes "History November 2026". Only devices whose name still matches the name template are renamed, so any device you rename yourself is left alone. If the new name is already used by another device, the plugin logs a warning and leaves that device's name as it is.
 
 ## How "today", "yesterday" and "month to date" work
 

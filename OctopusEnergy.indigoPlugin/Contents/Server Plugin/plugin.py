@@ -30,6 +30,18 @@ HOME_MINI_LOOKUP_RETRY = 3600   # retry device ID discovery hourly if not found
 HOME_MINI_ERROR_BACKOFF = 900   # back off 15 minutes after a failed telemetry query
 
 # States owned by the Home Mini updater when it is active
+HISTORIC_NO_DATA_RETRY = 3600      # retry hourly while Octopus has no data for the month yet
+HISTORIC_INCOMPLETE_RETRY = 10800  # re-check every 3 hours while yesterday's data is missing
+HISTORIC_ERROR_RETRY = 1800        # retry after an API error
+HISTORIC_EXCEPTION_RETRY = 900     # retry after an unexpected exception
+
+HISTORIC_TYPES = ('electricityMeterHistoric', 'gasMeterHistoric', 'exportMeterHistoric')
+HISTORIC_PARENT_TYPES = {
+    'electricityMeterHistoric': 'electricityMeter',
+    'gasMeterHistoric': 'gasMeter',
+    'exportMeterHistoric': 'exportMeter',
+}
+
 TODAY_STATE_KEYS = {'kWhToday', 'costToday', 'costTodayWithStanding', 'todayTotal', 'todayCost'}
 
 # ---------------------------------------------------------------------------
@@ -98,6 +110,14 @@ class Plugin(indigo.PluginBase):
         self.home_mini_device_ids = {}    # meter serial -> smart device ID (EUI64)
         self.home_mini_lookup_after = 0   # earliest time to retry device ID discovery
         self.next_live_update = {}        # dev.id -> next telemetry poll time
+        self.home_mini_outage = False     # True while Octopus telemetry is unavailable
+        self.last_graphql_error = None
+        
+        # Historic device auto-rename: (dev.id, wanted name) pairs already warned about
+        self.rename_clash_warned = set()
+        
+        # Historic devices: (dev.id, month name) already reported as having no data
+        self.historic_no_data_logged = set()
         
         # Cache for tariff rates to detect changes
         self.rate_cache = {}
@@ -390,6 +410,9 @@ class Plugin(indigo.PluginBase):
             while True:
                 current_time = time.time()
                 
+                # Keep historic device names in step with the month they show
+                self._rename_historic_devices()
+                
                 # Update all devices
                 for dev in indigo.devices.iter("self"):
                     if not dev.enabled:
@@ -537,13 +560,20 @@ class Plugin(indigo.PluginBase):
             self.graphql_refresh_token = None
             return self._get_graphql_token(api_key)
 
-    def _graphql_query(self, query, variables=None, api_key=None, silent_schema_error=False):
+    def _graphql_query(self, query, variables=None, api_key=None, silent_schema_error=False,
+                       quiet_unavailable=False):
         """Execute a GraphQL query with authentication.
 
         If silent_schema_error is True, schema-related errors (missing fields)
         are logged at debug level instead of error, so optional/deprecated
         queries don't spam the log.
+
+        Octopus reports temporary outages as errorType SERVICE_AVAILABILITY
+        (e.g. KT-GB-4039 for smart meter telemetry). These are logged as a short
+        warning, or only at debug level if quiet_unavailable is True so the caller
+        can report the outage itself. self.last_graphql_error records the outcome.
         """
+        self.last_graphql_error = None
         token = self._get_graphql_token(api_key)
         if not token:
             return None
@@ -564,7 +594,21 @@ class Plugin(indigo.PluginBase):
             if response.status_code == 200:
                 data = response.json()
                 if 'errors' in data:
-                    self.logger.error(f"GraphQL query error: {data['errors']}")
+                    errors = data['errors'] or []
+                    types = {(e.get('extensions') or {}).get('errorType') for e in errors}
+                    codes = sorted({(e.get('extensions') or {}).get('errorCode', '?') for e in errors})
+                    
+                    if errors and types == {'SERVICE_AVAILABILITY'}:
+                        self.last_graphql_error = 'service_unavailable'
+                        message = f"Octopus service temporarily unavailable ({', '.join(codes)})"
+                        if quiet_unavailable:
+                            self.debugLog(message)
+                        else:
+                            self.logger.warning(f"{message} - will retry")
+                        return None
+                    
+                    self.last_graphql_error = 'error'
+                    self.logger.error(f"GraphQL query error: {errors}")
                     return None
                 return data.get('data')
             elif response.status_code == 400 and silent_schema_error:
@@ -1381,10 +1425,18 @@ class Plugin(indigo.PluginBase):
                 'end': now.isoformat()
             }
             
-            data = self._graphql_query(query, variables, api_key=api_key)
+            data = self._graphql_query(query, variables, api_key=api_key, quiet_unavailable=True)
             if data is None:
                 self.next_live_update[dev.id] = current_time + HOME_MINI_ERROR_BACKOFF
+                if self.last_graphql_error == 'service_unavailable' and not self.home_mini_outage:
+                    self.home_mini_outage = True
+                    self.logger.warning("Home Mini data is temporarily unavailable from Octopus - "
+                                        "will keep retrying every 15 minutes")
                 return
+            
+            if self.home_mini_outage:
+                self.home_mini_outage = False
+                self.logger.info("Home Mini data is available again")
             
             readings = data.get('today') or []
             latest = (data.get('latest') or [None])[-1] or {}
@@ -3502,7 +3554,8 @@ class Plugin(indigo.PluginBase):
                 # Create new device
                 props = {
                     'linkedMeterSerial': parent_serial,
-                    'monthsPrior': str(months_prior)
+                    'monthsPrior': str(months_prior),
+                    'nameTemplate': name_template  # used for automatic monthly renaming
                 }
                 
                 new_dev = indigo.device.create(
@@ -3528,6 +3581,76 @@ class Plugin(indigo.PluginBase):
                 import traceback
                 self.logger.error(traceback.format_exc())
     
+    def _historic_name_template(self, dev):
+        """Name template for a historic device: its own (newer devices) or its parent meter's"""
+        template = dev.pluginProps.get('nameTemplate', '')
+        if template:
+            return template
+        
+        parent_type = HISTORIC_PARENT_TYPES.get(dev.deviceTypeId)
+        linked_serial = dev.pluginProps.get('linkedMeterSerial', '')
+        if parent_type and linked_serial:
+            for parent in indigo.devices.iter(f"self.{parent_type}"):
+                if parent.pluginProps.get('serialNumber') == linked_serial:
+                    return parent.pluginProps.get('historicNameTemplate', '')
+        return ''
+    
+    def _rename_historic_devices(self):
+        """Rename auto-named historic devices when the month they cover changes.
+        
+        Only devices whose current name still matches their name template are
+        renamed, so names set by hand are left alone. Devices are processed
+        newest month first per meter, so each name is freed before the next
+        device needs it (e.g. November -> December, then October -> November).
+        """
+        try:
+            now = datetime.now(UK_TZ)
+            
+            historic = [d for d in indigo.devices.iter("self")
+                        if d.deviceTypeId in HISTORIC_TYPES and d.enabled]
+            historic.sort(key=lambda d: (d.pluginProps.get('linkedMeterSerial', ''),
+                                         int(d.pluginProps.get('monthsPrior', 0) or 0)))
+            
+            for dev in historic:
+                template = self._historic_name_template(dev)
+                if not template or '%' not in template:
+                    continue
+                
+                months_prior = int(dev.pluginProps.get('monthsPrior', 0) or 0)
+                t_year, t_month = month_shift(now.year, now.month, -months_prior)
+                wanted = datetime(t_year, t_month, 1).strftime(template)
+                
+                if dev.name == wanted:
+                    continue
+                
+                # Only touch names that were generated from the template
+                try:
+                    datetime.strptime(dev.name, template)
+                except ValueError:
+                    continue
+                
+                # Make sure the name is free
+                try:
+                    holder = indigo.devices[wanted]
+                except KeyError:
+                    holder = None
+                
+                if holder is not None and holder.id != dev.id:
+                    key = (dev.id, wanted)
+                    if key not in self.rename_clash_warned:
+                        self.rename_clash_warned.add(key)
+                        self.logger.warning(f"Can't rename \"{dev.name}\" to \"{wanted}\" - "
+                                            f"another device already has that name")
+                    continue
+                
+                old_name = dev.name
+                dev.name = wanted
+                dev.replaceOnServer()
+                self.logger.info(f"Renamed \"{old_name}\" to \"{wanted}\"")
+        
+        except Exception as e:
+            self.logger.error(f"Error renaming historic devices: {str(e)}")
+    
     def _update_historic_meter(self, dev, current_time):
         """Update historic meter with monthly day-by-day data"""
         try:
@@ -3535,11 +3658,10 @@ class Plugin(indigo.PluginBase):
             uk_tz = pytz.timezone('Europe/London')
             now = datetime.now(uk_tz)
             
-            # Check if it's midnight (or within first minute of the day)
-            if now.hour != 0 and dev.id in self.next_consumption_update:
-                # Not midnight and we've already run - skip
-                if current_time < self.next_consumption_update.get(dev.id, 0):
-                    return
+            # Respect the schedule (first run happens immediately; see the
+            # scheduling at the end of this method for the follow-ups)
+            if current_time < self.next_consumption_update.get(dev.id, 0):
+                return
             
             # Get configuration
             linked_serial = dev.pluginProps.get('linkedMeterSerial', '')
@@ -3656,14 +3778,25 @@ class Plugin(indigo.PluginBase):
                 self.logger.error(f"  MPAN/MPRN: {mpan_mprn}, Serial: {linked_serial}")
                 
                 dev.updateStateOnServer('status', f'API Error: {response.status_code}')
+                self.next_consumption_update[dev.id] = current_time + HISTORIC_ERROR_RETRY
                 return
             
             data = response.json()
             results = data.get('results', [])
             
             if not results:
-                self.logger.info(f"No consumption data available for {month_name}")
-                dev.updateStateOnServer('status', f'No Data Available')
+                # Octopus usually publishes a day's readings some hours after it ends,
+                # so early in a month there can be nothing yet. Say so once, then retry quietly.
+                log_key = (dev.id, month_name)
+                if log_key not in self.historic_no_data_logged:
+                    self.historic_no_data_logged.add(log_key)
+                    self.logger.info(f"{dev.name}: No consumption data published yet for {month_name} - "
+                                     f"will check again hourly")
+                else:
+                    self.debugLog(f"{dev.name}: Still no consumption data for {month_name}")
+                dev.updateStateOnServer('status', 'No Data Yet')
+                dev.updateStateOnServer('monthName', month_name)
+                self.next_consumption_update[dev.id] = current_time + HISTORIC_NO_DATA_RETRY
                 return
             
             # For gas meters, check if conversion needed
@@ -3922,10 +4055,18 @@ class Plugin(indigo.PluginBase):
                 # Still log at DEBUG level for troubleshooting
                 self.debugLog(f"Updated {dev.name}: {total_kwh:.1f} kWh, £{total_cost:.2f}")
             
-            # Schedule next update for tomorrow at midnight + 5 minutes
-            tomorrow = uk_midnight(now.date() + timedelta(days=1)) + timedelta(minutes=5)
-            self.next_consumption_update[dev.id] = tomorrow.timestamp()
+            # Schedule the next update. If the last expected day (yesterday, or the
+            # month's final day for past months) has no readings yet, check again
+            # in a few hours; otherwise wait until just after midnight.
+            tomorrow = (uk_midnight(now.date() + timedelta(days=1)) + timedelta(minutes=5)).timestamp()
+            if last_day.day not in daily_consumption:
+                self.next_consumption_update[dev.id] = min(current_time + HISTORIC_INCOMPLETE_RETRY, tomorrow)
+                self.debugLog(f"{dev.name}: Readings for {last_day.strftime('%d %B')} not published yet - "
+                              f"checking again later")
+            else:
+                self.next_consumption_update[dev.id] = tomorrow
             
         except Exception as e:
             self._log_error_gracefully(dev.name, "Historic meter update", e)
             dev.updateStateOnServer('status', 'Error' if not self._is_network_error(e) else 'Network Error')
+            self.next_consumption_update[dev.id] = current_time + HISTORIC_EXCEPTION_RETRY
