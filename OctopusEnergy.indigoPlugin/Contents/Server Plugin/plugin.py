@@ -19,8 +19,20 @@ import logging
 import time
 
 # Constants
-API_BASE_URL = "https://api.octopus.energy/v1"
-GRAPHQL_URL = "https://api.octopus.energy/v1/graphql/"
+# Octopus moved its public API from api.octopus.energy to api.oegb-kraken.energy
+# (announced Oct 2026; the old host now answers 410 DOMAIN_MIGRATED)
+API_HOST = "api.oegb-kraken.energy"
+OLD_API_HOSTS = ("api.octopus.energy",)
+API_BASE_URL = f"https://{API_HOST}/v1"
+GRAPHQL_URL = f"https://{API_HOST}/v1/graphql/"
+
+
+def current_api_url(url):
+    """Rewrite a URL on a retired Octopus API host to the current one.
+    The API still returns pagination 'next' links on the old host."""
+    for old in OLD_API_HOSTS:
+        url = url.replace(f"://{old}/", f"://{API_HOST}/")
+    return url
 DEFAULT_POLL_INTERVAL = 1800  # 30 minutes for consumption
 RATE_POLL_INTERVAL = 900      # 15 minutes for tariff rates
 MAX_RETRIES = 3
@@ -98,6 +110,10 @@ class Plugin(indigo.PluginBase):
             raise_on_status=False
         )
         self.session.mount('https://', HTTPAdapter(max_retries=retry))
+        
+        # Report an Octopus API domain move once, clearly, wherever it's hit
+        self.domain_migration_reported = False
+        self.session.hooks['response'].append(self._check_domain_migrated)
         
         # Unit-rate cache for cost calculations: key -> (expiry_ts, results)
         self.unit_rate_cache = {}
@@ -560,6 +576,24 @@ class Plugin(indigo.PluginBase):
             self.graphql_refresh_token = None
             return self._get_graphql_token(api_key)
 
+    def _check_domain_migrated(self, response, *args, **kwargs):
+        """requests response hook: spot HTTP 410 DOMAIN_MIGRATED and log it once"""
+        if response.status_code != 410 or self.domain_migration_reported:
+            return response
+        try:
+            errors = response.json().get('errors') or []
+        except Exception:
+            errors = []
+        for err in errors:
+            ext = err.get('extensions') or {}
+            if ext.get('errorType') == 'DOMAIN_MIGRATED':
+                self.domain_migration_reported = True
+                self.logger.error(f"Octopus has moved its API to a new address "
+                                  f"({ext.get('newUrl', 'unknown')}). This plugin needs updating "
+                                  f"- check for a new release")
+                break
+        return response
+    
     def _graphql_query(self, query, variables=None, api_key=None, silent_schema_error=False,
                        quiet_unavailable=False):
         """Execute a GraphQL query with authentication.
@@ -614,6 +648,10 @@ class Plugin(indigo.PluginBase):
             elif response.status_code == 400 and silent_schema_error:
                 # Schema mismatch (field not in schema, etc.) - log quietly
                 self.debugLog(f"GraphQL query unsupported (HTTP 400): {response.text[:200]}")
+                return None
+            elif response.status_code == 410:
+                # Domain move - already reported once by _check_domain_migrated
+                self.last_graphql_error = 'domain_migrated'
                 return None
             else:
                 self.logger.error(f"GraphQL query failed: HTTP {response.status_code}")
@@ -1599,6 +1637,8 @@ class Plugin(indigo.PluginBase):
             data = response.json()
             results.extend(data.get('results', []))
             url = data.get('next')
+            if url:
+                url = current_api_url(url)
             params = None  # 'next' already carries the query string
         
         # Past windows won't change; today's/future can (e.g. Agile publishing)
