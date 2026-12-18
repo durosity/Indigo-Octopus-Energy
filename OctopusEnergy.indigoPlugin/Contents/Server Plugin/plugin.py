@@ -114,6 +114,7 @@ class Plugin(indigo.PluginBase):
         # Report an Octopus API domain move once, clearly, wherever it's hit
         self.domain_migration_reported = False
         self.session.hooks['response'].append(self._check_domain_migrated)
+        self.session.hooks['response'].append(self._note_connection_ok)
         
         # Unit-rate cache for cost calculations: key -> (expiry_ts, results)
         self.unit_rate_cache = {}
@@ -127,6 +128,7 @@ class Plugin(indigo.PluginBase):
         self.home_mini_lookup_after = 0   # earliest time to retry device ID discovery
         self.next_live_update = {}        # dev.id -> next telemetry poll time
         self.home_mini_outage = False     # True while Octopus telemetry is unavailable
+        self.connection_lost_at = None       # time Octopus became unreachable (None = connected)
         self.last_graphql_error = None
         
         # Historic device auto-rename: (dev.id, wanted name) pairs already warned about
@@ -171,11 +173,45 @@ class Plugin(indigo.PluginBase):
             'nodename nor servname'
         ])
     
-    def _log_error_gracefully(self, dev_name, operation, exception):
-        """Log errors gracefully - simple message for network errors, full trace for others"""
+    def _is_dns_failure(self, exception):
+        """True when the Octopus address couldn't be looked up - usually no internet at all"""
+        error_str = str(exception).lower()
+        return any(k in error_str for k in ('failed to resolve', 'name resolution', 'nodename nor servname'))
+    
+    def _note_connection_lost(self, exception, context=""):
+        """Record that Octopus can't be reached. Logs one warning per outage."""
+        if self.connection_lost_at is not None:
+            self.debugLog(f"Still can't reach Octopus{f' ({context})' if context else ''}: {exception}")
+            return
+        self.connection_lost_at = time.time()
+        if self._is_dns_failure(exception):
+            self.logger.warning("Can't reach Octopus - your internet connection appears to be down. "
+                                "Will keep retrying and update automatically once it's back")
+        else:
+            self.logger.warning("Octopus isn't responding (timed out after retries). "
+                                "Will keep retrying and update automatically once it's back")
+        self.debugLog(f"Connection lost{f' during {context}' if context else ''}: {exception}")
+    
+    def _note_connection_ok(self, response, *args, **kwargs):
+        """requests response hook: any HTTP response means Octopus is reachable again"""
+        if self.connection_lost_at is not None:
+            minutes = max(1, round((time.time() - self.connection_lost_at) / 60))
+            self.connection_lost_at = None
+            self.logger.info(f"Connection to Octopus restored (was unavailable for about "
+                             f"{minutes} minute{'s' if minutes != 1 else ''})")
+        return response
+    
+    def _log_exception(self, message, exception):
+        """Log an error - or, if it's a network problem, fold it into the connection state"""
         if self._is_network_error(exception):
-            self.logger.warning(f"{dev_name}: {operation} failed - Network unavailable (will retry)")
-            dev_name_for_lookup = dev_name
+            self._note_connection_lost(exception, message)
+        else:
+            self.logger.error(f"{message}: {str(exception)}")
+    
+    def _log_error_gracefully(self, dev_name, operation, exception):
+        """Log errors gracefully - one plugin-wide warning for network outages, full trace for others"""
+        if self._is_network_error(exception):
+            self._note_connection_lost(exception, f"{dev_name}: {operation}")
             # Find device and update status
             for dev in indigo.devices.iter("self"):
                 if dev.name == dev_name:
@@ -447,7 +483,7 @@ class Plugin(indigo.PluginBase):
                             self._update_historic_meter(dev, current_time)
                     
                     except Exception as e:
-                        self.logger.error(f"Error updating {dev.name}: {str(e)}")
+                        self._log_exception(f"Error updating {dev.name}", e)
                         dev.updateStateOnServer('status', 'Error')
                 
                 self.sleep(60)  # Check every minute
@@ -502,7 +538,7 @@ class Plugin(indigo.PluginBase):
             response = self.session.post(
                 GRAPHQL_URL,
                 json={'query': mutation, 'variables': variables},
-                timeout=10
+                timeout=20
             )
 
             if response.status_code == 200:
@@ -525,7 +561,11 @@ class Plugin(indigo.PluginBase):
                 return None
 
         except Exception as e:
-            self.logger.error(f"GraphQL authentication error: {str(e)}")
+            if self._is_network_error(e):
+                self.last_graphql_error = 'network'
+                self.debugLog(f"GraphQL authentication: network error: {e}")
+            else:
+                self.logger.error(f"GraphQL authentication error: {str(e)}")
             return None
 
     def _refresh_graphql_token(self, api_key):
@@ -550,7 +590,7 @@ class Plugin(indigo.PluginBase):
             response = self.session.post(
                 GRAPHQL_URL,
                 json={'query': mutation, 'variables': variables},
-                timeout=10
+                timeout=20
             )
 
             if response.status_code == 200:
@@ -572,7 +612,11 @@ class Plugin(indigo.PluginBase):
                 return self._get_graphql_token(api_key)
 
         except Exception as e:
-            self.logger.error(f"Token refresh error: {str(e)}")
+            if self._is_network_error(e):
+                self.last_graphql_error = 'network'
+                self.debugLog(f"Token refresh: network error: {e}")
+            else:
+                self.logger.error(f"Token refresh error: {str(e)}")
             self.graphql_refresh_token = None
             return self._get_graphql_token(api_key)
 
@@ -610,6 +654,8 @@ class Plugin(indigo.PluginBase):
         self.last_graphql_error = None
         token = self._get_graphql_token(api_key)
         if not token:
+            if self.last_graphql_error == 'network':
+                self._report_graphql_network_failure("authentication timed out", quiet_unavailable)
             return None
 
         try:
@@ -622,7 +668,7 @@ class Plugin(indigo.PluginBase):
                 GRAPHQL_URL,
                 json={'query': query, 'variables': variables or {}},
                 headers=headers,
-                timeout=10
+                timeout=20
             )
 
             if response.status_code == 200:
@@ -661,8 +707,16 @@ class Plugin(indigo.PluginBase):
                 return None
 
         except Exception as e:
-            self.logger.error(f"GraphQL query error: {str(e)}")
+            if self._is_network_error(e):
+                self._report_graphql_network_failure(e, quiet_unavailable)
+            else:
+                self.logger.error(f"GraphQL query error: {str(e)}")
             return None
+    
+    def _report_graphql_network_failure(self, error, quiet):
+        """GraphQL couldn't reach Octopus - reported through the plugin-wide connection state"""
+        self.last_graphql_error = 'network'
+        self._note_connection_lost(error, "GraphQL")
 
     ####################
     # Update Methods
@@ -1014,7 +1068,7 @@ class Plugin(indigo.PluginBase):
                 self.logger.warning(f"Export tariff not found for {dev.name}")
         
         except Exception as e:
-            self.logger.error(f"Export rate update error for {dev.name}: {str(e)}")
+            self._log_exception(f"Export rate update error for {dev.name}", e)
     
     def _convert_gas_to_kwh(self, dev, results):
         """Convert gas consumption from m³ to kWh if needed (SMETS2 meters)
@@ -1604,8 +1658,7 @@ class Plugin(indigo.PluginBase):
             
         except Exception as e:
             if self._is_network_error(e):
-                self.logger.warning(f"Rate lookup for cost calculation failed after retries "
-                                    f"(Octopus API busy/unreachable) - will retry next poll")
+                self._note_connection_lost(e, "rate lookup for cost calculation")
             else:
                 self.logger.error(f"Cost calculation error: {str(e)}")
             return 0.0
@@ -1845,7 +1898,7 @@ class Plugin(indigo.PluginBase):
                 dev.updateStateOnServer('status', 'No Data')
         
         except Exception as e:
-            self.logger.error(f"Export update error for {dev.name}: {str(e)}")
+            self._log_exception(f"Export update error for {dev.name}", e)
             dev.updateStateOnServer('status', 'Error')
     
     def _process_dual_rate(self, dev, day_response, night_response, now):
@@ -1902,7 +1955,7 @@ class Plugin(indigo.PluginBase):
             self._check_rate_triggers(dev, current_rate, in_cheap_period)
             
         except Exception as e:
-            self.logger.error(f"Dual rate processing error for {dev.name}: {str(e)}")
+            self._log_exception(f"Dual rate processing error for {dev.name}", e)
     
     def _fetch_standing_charges(self, dev, auth, product_code, tariff_code, now):
         """Fetch standing charges for electricity meter"""
@@ -1922,7 +1975,7 @@ class Plugin(indigo.PluginBase):
                     self.debugLog(f"Current standing charge for {dev.name}: {standing_charge:.2f} p/day")
         
         except Exception as e:
-            self.logger.error(f"Standing charge fetch error for {dev.name}: {str(e)}")
+            self._log_exception(f"Standing charge fetch error for {dev.name}", e)
     
     def _find_active_agreement(self, agreements, meter_serial, meter_type="meter"):
         """Find the currently active agreement from a list of agreements
@@ -2047,7 +2100,7 @@ class Plugin(indigo.PluginBase):
                             self._update_meter_tariff_info(matching_dev, agreements, now, 'gas')
         
         except Exception as e:
-            self.logger.error(f"Tariff change check error: {str(e)}")
+            self._log_exception(f"Tariff change check error", e)
     
     def _update_meter_tariff_info(self, dev, agreements, now, fuel_type):
         """Update meter device with tariff information and detect changes"""
@@ -2194,6 +2247,10 @@ class Plugin(indigo.PluginBase):
             
             # If tariff changed, update device properties and log
             if tariff_has_changed:
+                # Product the device was on before this change (needed for the
+                # old-rate lookup below and stored for split cost calculations)
+                current_product = dev.pluginProps.get('productCode', '')
+                
                 # Fetch old and new rates for comparison
                 api_key = self.pluginPrefs.get('apiKey', '')
                 old_rate = None
@@ -2220,7 +2277,6 @@ class Plugin(indigo.PluginBase):
 
                 
                 # Store previous tariff info for split cost calculations
-                current_product = dev.pluginProps.get('productCode', '')
                 dev.updateStatesOnServer([
                     {'key': 'previousTariffCode', 'value': current_device_tariff},
                     {'key': 'previousProductCode', 'value': current_product},
@@ -2260,7 +2316,7 @@ class Plugin(indigo.PluginBase):
                             indigo.trigger.execute(trigger)
         
         except Exception as e:
-            self.logger.error(f"Tariff info update error for {dev.name}: {str(e)}")
+            self._log_exception(f"Tariff info update error for {dev.name}", e)
 
     def _update_tariff_rates(self, dev, api_key):
         """Fetch and update tariff rates and standing charges for electricity meter"""
@@ -2716,7 +2772,7 @@ class Plugin(indigo.PluginBase):
                             indigo.trigger.execute(trigger)
             
         except Exception as e:
-            self.logger.error(f"Cheap period analysis error: {str(e)}")
+            self._log_exception(f"Cheap period analysis error", e)
 
     def _check_threshold_triggers(self, dev, old_rate, new_rate):
         """Check if rate crossed any trigger thresholds"""
@@ -3196,7 +3252,7 @@ class Plugin(indigo.PluginBase):
                 return (valuesDict, errorsDict)
         
         except Exception as e:
-            self.logger.error(f"Account discovery error: {str(e)}")
+            self._log_exception(f"Account discovery error", e)
             errorsDict['accountNumber'] = f"Error: {str(e)}"
             return (valuesDict, errorsDict)
         
@@ -3501,7 +3557,7 @@ class Plugin(indigo.PluginBase):
                 return (valuesDict, errorsDict)
         
         except Exception as e:
-            self.logger.error(f"Account discovery error: {str(e)}")
+            self._log_exception(f"Account discovery error", e)
             errorsDict['accountNumber'] = f"Error: {str(e)}"
             return (valuesDict, errorsDict)
         
@@ -3965,10 +4021,10 @@ class Plugin(indigo.PluginBase):
                                         
                                         self.debugLog(f"{dev.name}: Found {len(previous_standing_charge_map)} standing charge periods for previous tariff")
                         except Exception as e:
-                            self.logger.error(f"{dev.name}: Error fetching previous standing charges: {str(e)}")
+                            self._log_exception(f"{dev.name}: Error fetching previous standing charges", e)
                             
                 except Exception as e:
-                    self.logger.error(f"{dev.name}: Error fetching standing charges: {str(e)}")
+                    self._log_exception(f"{dev.name}: Error fetching standing charges", e)
                     include_standing = False
             
             for day, kwh in daily_consumption.items():

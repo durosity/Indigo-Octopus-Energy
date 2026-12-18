@@ -221,7 +221,9 @@ Trigger *Tariff Ending Soon* → send a notification.
 
 **Two historic devices show the same figures.** Check each device's **Months Prior** value; two set to `0` will both show the current month.
 
-**Warnings around midnight about rate lookups failing.** The Octopus API is busy just after midnight. The plugin retries automatically and tries again on the next poll, so occasional warnings are harmless.
+**"Can't reach Octopus" or "Octopus isn't responding" warnings.** The plugin logs one of these when it loses contact with Octopus: the first means your internet connection appears to be down, the second that Octopus is reachable but too slow to respond (common just after midnight, when the API is busy). It keeps retrying quietly, devices show `Network Error` in their status meanwhile, and you'll see "Connection to Octopus restored" once it's back. No action is needed.
+
+**"Home Mini data is temporarily unavailable from Octopus".** Octopus's smart meter telemetry service is down on their side (often just after midnight). Today values pause and catch up automatically once it's back.
 
 **Auto-discover account returns 403.** Type your account number in manually.
 
